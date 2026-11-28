@@ -1,0 +1,27 @@
+name: Build macOS App
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build SecretMenu.app
+        run: ./scripts/build-app.sh --universal
+
+      - name: Package zip
+        run: |
+          cd build
+          ditto -c -k --sequesterRsrc --keepParent SecretMenu.app SecretMenu-macOS.zip
+
+      - name: Upload SecretMenu.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SecretMenu-macOS
+          path: build/SecretMenu-macOS.zip
