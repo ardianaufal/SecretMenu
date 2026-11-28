@@ -1,0 +1,42 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach assets to (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal SecretMenu.app and SecretMenu.dmg
+        run: ./scripts/build-app.sh --universal --dmg
+
+      - name: Package zip
+        run: |
+          cd build
+          ditto -c -k --sequesterRsrc --keepParent SecretMenu.app SecretMenu-macOS.zip
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/SecretMenu.dmg build/SecretMenu-macOS.zip --clobber
+          else
+            gh release create "$TAG" build/SecretMenu.dmg build/SecretMenu-macOS.zip \
+              --title "SecretMenu $TAG" \
+              --generate-notes
+          fi
