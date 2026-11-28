@@ -10,8 +10,14 @@ let package = Package(
         .executable(name: "SecretMenu", targets: ["SecretMenu"])
     ],
     targets: [
+        .target(
+            name: "MenuBarClientBridge",
+            path: "Sources/MenuBarClientBridge",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "SecretMenu",
+            dependencies: ["MenuBarClientBridge"],
             path: "Sources/SecretMenu"
         )
     ]

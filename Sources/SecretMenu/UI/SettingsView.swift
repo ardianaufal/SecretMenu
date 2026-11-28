@@ -4,8 +4,60 @@ struct SettingsView: View {
     @ObservedObject var settings: SettingsStore
     let onShowOnboarding: () -> Void
 
+    @State private var isAccessibilityGranted = MacOS27VisibilityEngine.isAccessibilityGranted
+    private let isMacOS27 = MacOS27VisibilityEngine.isAvailable
+    private let isInApplications = MacOS27VisibilityEngine.isRunningFromApplications
+
     var body: some View {
         Form {
+            if isMacOS27 {
+                Section("macOS 27 Setup") {
+                    HStack {
+                        Image(systemName: isInApplications ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(isInApplications ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Installed in /Applications")
+                            if !isInApplications {
+                                Text("Move SecretMenu.app to /Applications so macOS keeps its icon visible while hiding.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+
+                    HStack {
+                        Image(systemName: isAccessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(isAccessibilityGranted ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Accessibility Permission")
+                            Text(isAccessibilityGranted
+                                 ? "Granted — SecretMenu can detect icons to the left of the arrow."
+                                 : "Required on macOS 27 so SecretMenu knows which icons are to the left of the arrow.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if !isAccessibilityGranted {
+                            Button("Grant…") {
+                                MacOS27VisibilityEngine.requestAccessibilityPermission()
+                                MacOS27VisibilityEngine.openAccessibilitySettings()
+                            }
+                        }
+                    }
+
+                    if !isAccessibilityGranted {
+                        HStack {
+                            Spacer()
+                            Button("Refresh Status") {
+                                isAccessibilityGranted = MacOS27VisibilityEngine.isAccessibilityGranted
+                            }
+                            .font(.caption)
+                        }
+                    }
+                }
+            }
+
             Section("Reveal") {
                 Toggle("Hover over SecretMenu icon to reveal", isOn: $settings.hoverToReveal)
 
@@ -52,7 +104,9 @@ struct SettingsView: View {
                     }
                 }
 
-                Toggle("Show divider line when expanded", isOn: $settings.showSeparatorLine)
+                if !isMacOS27 {
+                    Toggle("Show divider line when expanded", isOn: $settings.showSeparatorLine)
+                }
             }
 
             Section("General") {
@@ -77,6 +131,11 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 500)
+        .frame(width: 460, height: isMacOS27 ? 600 : 500)
+        .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in
+            if isMacOS27 {
+                isAccessibilityGranted = MacOS27VisibilityEngine.isAccessibilityGranted
+            }
+        }
     }
 }

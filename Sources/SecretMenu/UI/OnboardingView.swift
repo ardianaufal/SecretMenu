@@ -4,6 +4,9 @@ struct OnboardingView: View {
     let onDone: () -> Void
     let onOpenSettings: () -> Void
 
+    @State private var isAccessibilityGranted = MacOS27VisibilityEngine.isAccessibilityGranted
+    private let isMacOS27 = MacOS27VisibilityEngine.isAvailable
+
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) {
@@ -33,9 +36,11 @@ struct OnboardingView: View {
                     .background(Color.accentColor.opacity(0.14))
                     .cornerRadius(6)
 
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.6))
-                        .frame(width: 2, height: 14)
+                    if !isMacOS27 {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.6))
+                            .frame(width: 2, height: 14)
+                    }
 
                     Image(systemName: "chevron.left")
                         .font(.system(size: 12, weight: .bold))
@@ -75,7 +80,9 @@ struct OnboardingView: View {
                 stepRow(
                     number: "1",
                     title: "Choose icons to hide",
-                    detail: "Hold ⌘ (Command) and drag any menu bar icon to the left of the | divider."
+                    detail: isMacOS27
+                        ? "Hold ⌘ (Command) and drag any menu bar icon to the left of the SecretMenu icon."
+                        : "Hold ⌘ (Command) and drag any menu bar icon to the left of the | divider."
                 )
                 stepRow(
                     number: "2",
@@ -87,6 +94,24 @@ struct OnboardingView: View {
                     title: "Auto-hides when you're done",
                     detail: "After you click an icon and finish using it, SecretMenu tucks everything away automatically. Right-click the icon anytime for Settings or to Pin."
                 )
+            }
+
+            if isMacOS27 && !isAccessibilityGranted {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield")
+                        .foregroundColor(.orange)
+                    Text("macOS 27 requires Accessibility permission so SecretMenu can see which icons sit to the left of the arrow.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("Grant…") {
+                        MacOS27VisibilityEngine.requestAccessibilityPermission()
+                        MacOS27VisibilityEngine.openAccessibilitySettings()
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.1))
+                .cornerRadius(8)
             }
 
             Divider()
@@ -104,7 +129,12 @@ struct OnboardingView: View {
             }
         }
         .padding(24)
-        .frame(width: 460)
+        .frame(width: 480)
+        .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in
+            if isMacOS27 {
+                isAccessibilityGranted = MacOS27VisibilityEngine.isAccessibilityGranted
+            }
+        }
     }
 
     private func stepRow(number: String, title: String, detail: String) -> some View {

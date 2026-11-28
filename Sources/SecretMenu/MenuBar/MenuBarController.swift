@@ -8,27 +8,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let onOpenSettings: () -> Void
     private let onOpenOnboarding: () -> Void
 
+    private let useNativeMacOS27Engine: Bool
+    private let nativeEngine = MacOS27VisibilityEngine()
+
     private let toggleItem: NSStatusItem
-    private let separatorItem: NSStatusItem
+    private let separatorItem: NSStatusItem?
     private var monitor: HoverAndAutoHideMonitor!
     private var cancellables = Set<AnyCancellable>()
-    private var screenParamsObserver: NSObjectProtocol?
 
     private let legacyCollapsedSeparatorLength: CGFloat = 10_000
     private let expandedSeparatorLength: CGFloat = 18
 
-    /// On macOS 27+, requesting a status item wider than the remaining menu bar space
-    /// causes macOS to eject only the separator instead of pushing icons off-screen.
-    /// We binary-search and cache the maximum laid-out length for the current display.
-    private var calibratedCollapsedLength: CGFloat?
-    private var calibrationTask: Task<Void, Never>?
-
     private(set) var isExpanded: Bool = true
     private(set) var isPinned: Bool = false
-
-    private var isMacOS27OrLater: Bool {
-        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
-    }
 
     private lazy var contextMenu: NSMenu = {
         let menu = NSMenu()
@@ -44,27 +36,29 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.settings = settings
         self.onOpenSettings = onOpenSettings
         self.onOpenOnboarding = onOpenOnboarding
+        self.useNativeMacOS27Engine = MacOS27VisibilityEngine.isAvailable
 
-        // Create toggleItem first, then separatorItem.
-        // macOS places newly created status items to the left of existing ones,
-        // so separatorItem starts naturally to the left of toggleItem.
         self.toggleItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.toggleItem.autosaveName = "SecretMenu.ToggleItem"
 
-        self.separatorItem = NSStatusBar.system.statusItem(withLength: expandedSeparatorLength)
-        self.separatorItem.autosaveName = "SecretMenu.SeparatorItem"
+        if self.useNativeMacOS27Engine {
+            // On macOS 27, the toggle icon itself acts as the divider (left = hidden, right = visible).
+            self.separatorItem = nil
+        } else {
+            let sep = NSStatusBar.system.statusItem(withLength: expandedSeparatorLength)
+            sep.autosaveName = "SecretMenu.SeparatorItem"
+            self.separatorItem = sep
+        }
 
         super.init()
 
         configureItems()
         configureMonitor()
         observeSettings()
-        observeDisplayChanges()
 
-        // Apply initial visibility state after the status bar finishes initial layout.
         if settings.hideOnLaunch && settings.hasCompletedOnboarding {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.collapse()
+                self?.collapse(promptIfNeeded: false)
             }
         } else {
             expand(notifyMonitor: false)
@@ -72,26 +66,26 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func shutdown() {
-        calibrationTask?.cancel()
-        calibrationTask = nil
         monitor.stop()
-        if let observer = screenParamsObserver {
-            NotificationCenter.default.removeObserver(observer)
-            screenParamsObserver = nil
+        if useNativeMacOS27Engine {
+            nativeEngine.showAllIcons()
+        } else {
+            separatorItem?.length = expandedSeparatorLength
         }
-        // Restore separator length before terminating so layout stays clean.
-        separatorItem.length = expandedSeparatorLength
     }
 
     // MARK: - Public Controls
 
     func expand(notifyMonitor: Bool = true) {
-        calibrationTask?.cancel()
-        calibrationTask = nil
-
         isExpanded = true
-        separatorItem.length = expandedSeparatorLength
-        updateSeparatorAppearance()
+
+        if useNativeMacOS27Engine {
+            nativeEngine.showAllIcons()
+        } else {
+            separatorItem?.length = expandedSeparatorLength
+            updateSeparatorAppearance()
+        }
+
         updateToggleAppearance()
 
         if notifyMonitor {
@@ -99,37 +93,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    func collapse() {
-        guard isSeparatorPositionedCorrectly() else {
-            // Avoid hiding our own toggle button if the user accidentally dragged
-            // the separator to the right of the toggle icon.
-            isExpanded = true
-            separatorItem.length = expandedSeparatorLength
-            updateSeparatorAppearance()
-            updateToggleAppearance(orderWarning: true)
-            return
-        }
-
-        calibrationTask?.cancel()
-        calibrationTask = nil
-
-        isExpanded = false
-        isPinned = false
-        updateSeparatorAppearance()
-        updateToggleAppearance()
-        monitor.notifyCollapsed()
-
-        if isMacOS27OrLater {
-            collapseWithAdaptiveLength()
+    func collapse(promptIfNeeded: Bool = true) {
+        if useNativeMacOS27Engine {
+            collapseNativeMacOS27(promptIfNeeded: promptIfNeeded)
         } else {
-            separatorItem.length = legacyCollapsedSeparatorLength
-            verifyCollapseOrFallbackToCalibration()
+            collapseLegacy()
         }
     }
 
     func toggle() {
         if isExpanded {
-            collapse()
+            collapse(promptIfNeeded: true)
         } else {
             expand()
         }
@@ -144,98 +118,58 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         monitor.refreshAutoHideState()
     }
 
-    // MARK: - Adaptive Collapse (macOS 27+ Support)
+    // MARK: - Collapse Engines
 
-    private func collapseWithAdaptiveLength() {
-        if let cached = calibratedCollapsedLength {
-            separatorItem.length = cached
-            // Verify the cached length wasn't ejected (e.g. if app menus grew wider).
-            calibrationTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 60_000_000)
-                guard let self, !Task.isCancelled, !self.isExpanded else { return }
-                if !self.isSeparatorPinnedNextToToggle() {
-                    self.calibratedCollapsedLength = nil
-                    await self.calibrateCollapsedLength()
-                }
+    private func collapseNativeMacOS27(promptIfNeeded: Bool) {
+        guard MacOS27VisibilityEngine.isRunningFromApplications else {
+            isExpanded = true
+            updateToggleAppearance(warningMessage: "Move SecretMenu.app to /Applications to hide icons on macOS 27")
+            if promptIfNeeded {
+                onOpenSettings()
             }
-        } else {
-            calibrationTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.calibrateCollapsedLength()
-            }
-        }
-    }
-
-    /// Safety net for older macOS versions or betas: if 10,000pt gets ejected,
-    /// fall back automatically to binary-search calibration.
-    private func verifyCollapseOrFallbackToCalibration() {
-        calibrationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            guard let self, !Task.isCancelled, !self.isExpanded else { return }
-            if !self.isSeparatorPinnedNextToToggle() {
-                await self.calibrateCollapsedLength()
-            }
-        }
-    }
-
-    private func calibrateCollapsedLength() async {
-        guard let toggleFrame = toggleItem.button?.window?.frame else {
-            separatorItem.length = 400
             return
         }
 
-        let screen = toggleItem.button?.window?.screen ?? NSScreen.main
-        let screenMinX = screen?.frame.minX ?? 0
-        let availableLeftOfToggle = max(200, toggleFrame.minX - screenMinX)
+        guard MacOS27VisibilityEngine.isAccessibilityGranted else {
+            isExpanded = true
+            updateToggleAppearance(warningMessage: "Grant Accessibility permission in Settings to hide icons on macOS 27")
+            if promptIfNeeded {
+                MacOS27VisibilityEngine.requestAccessibilityPermission()
+                onOpenSettings()
+            }
+            return
+        }
 
-        var low: CGFloat = expandedSeparatorLength
-        var high: CGFloat = availableLeftOfToggle
-        var best: CGFloat = expandedSeparatorLength
+        isExpanded = false
+        isPinned = false
+        updateToggleAppearance()
+        monitor.notifyCollapsed()
 
-        // 9 iterations narrows a 2000pt span to < 4pt precision in ~300ms.
-        for _ in 0..<9 {
-            if Task.isCancelled || isExpanded { return }
-
-            let mid = floor((low + high) / 2)
-            separatorItem.length = mid
-
-            try? await Task.sleep(nanoseconds: 35_000_000)
-            if Task.isCancelled || isExpanded { return }
-
-            if isSeparatorPinnedNextToToggle() {
-                best = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
+        let fallbackX = toggleItem.button?.window?.frame.minX
+        nativeEngine.hideIconsLeftOf(fallbackBoundaryX: fallbackX) { [weak self] success in
+            guard let self else { return }
+            if !success && !self.isExpanded {
+                self.isExpanded = true
+                self.updateToggleAppearance(warningMessage: "Could not hide icons — check Accessibility permission in Settings")
             }
         }
-
-        guard !Task.isCancelled, !isExpanded else { return }
-
-        // Leave a small safety margin so minor clock/menu width fluctuations
-        // don't push the separator over the ejection threshold.
-        let safeLength = max(expandedSeparatorLength + 20, best - 8)
-        calibratedCollapsedLength = safeLength
-        separatorItem.length = safeLength
     }
 
-    /// On macOS 27, a laid-out separator grows leftward while its right edge stays
-    /// anchored next to the toggle button. An ejected separator jumps far away.
-    private func isSeparatorPinnedNextToToggle() -> Bool {
-        guard let toggleWindow = toggleItem.button?.window,
-              let sepWindow = separatorItem.button?.window else {
-            return false
+    private func collapseLegacy() {
+        guard isSeparatorPositionedCorrectly() else {
+            isExpanded = true
+            separatorItem?.length = expandedSeparatorLength
+            updateSeparatorAppearance()
+            updateToggleAppearance(warningMessage: "⌘-drag the | divider to the left of this icon to hide icons")
+            return
         }
 
-        if !sepWindow.isVisible {
-            return false
-        }
-
-        let toggleFrame = toggleWindow.frame
-        let sepFrame = sepWindow.frame
-        let gap = toggleFrame.minX - sepFrame.maxX
-
-        return gap >= -12 && gap <= 48
+        isExpanded = false
+        isPinned = false
+        separatorItem?.length = legacyCollapsedSeparatorLength
+        updateSeparatorAppearance()
+        updateToggleAppearance()
+        monitor.notifyCollapsed()
     }
 
     // MARK: - Setup
@@ -267,7 +201,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 self?.expand()
             },
             onHideRequested: { [weak self] in
-                self?.collapse()
+                self?.collapse(promptIfNeeded: false)
             }
         )
         monitor.start()
@@ -297,22 +231,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 self?.monitor.refreshAutoHideState()
             }
             .store(in: &cancellables)
-    }
-
-    private func observeDisplayChanges() {
-        screenParamsObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.calibratedCollapsedLength = nil
-                if !self.isExpanded {
-                    self.collapse()
-                }
-            }
-        }
     }
 
     // MARK: - Button Actions & Context Menu
@@ -360,13 +278,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pinMenuItem.state = isPinned ? .on : .off
         contextMenu.addItem(pinMenuItem)
 
-        let recalibrateItem = NSMenuItem(
-            title: "Recalibrate Hide Width",
-            action: #selector(menuRecalibrate),
-            keyEquivalent: ""
-        )
-        recalibrateItem.target = self
-        contextMenu.addItem(recalibrateItem)
+        if useNativeMacOS27Engine && !MacOS27VisibilityEngine.isAccessibilityGranted {
+            contextMenu.addItem(.separator())
+            let axItem = NSMenuItem(
+                title: "Grant Accessibility Permission…",
+                action: #selector(menuGrantAccessibility),
+                keyEquivalent: ""
+            )
+            axItem.target = self
+            contextMenu.addItem(axItem)
+        }
 
         contextMenu.addItem(.separator())
 
@@ -401,7 +322,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        // Clear menu so subsequent left-clicks trigger handleToggleButtonAction directly.
         toggleItem.menu = nil
     }
 
@@ -413,9 +333,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         setPinned(!isPinned)
     }
 
-    @objc private func menuRecalibrate() {
-        calibratedCollapsedLength = nil
-        collapse()
+    @objc private func menuGrantAccessibility() {
+        MacOS27VisibilityEngine.requestAccessibilityPermission()
+        MacOS27VisibilityEngine.openAccessibilitySettings()
     }
 
     @objc private func menuOpenSettings() {
@@ -432,11 +352,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Appearance & Layout Safety
 
-    private func updateToggleAppearance(orderWarning: Bool = false) {
+    private func updateToggleAppearance(warningMessage: String? = nil) {
         guard let button = toggleItem.button else { return }
 
         let symbolName: String
-        if orderWarning {
+        if warningMessage != nil {
             symbolName = "exclamationmark.triangle"
         } else if isPinned {
             symbolName = "pin.fill"
@@ -452,8 +372,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         image?.isTemplate = true
         button.image = image
 
-        if orderWarning {
-            button.toolTip = "⌘-drag the | divider to the left of this icon to hide icons"
+        if let warningMessage {
+            button.toolTip = warningMessage
         } else if isPinned {
             button.toolTip = "SecretMenu (Pinned) — Click to hide, right-click for options"
         } else if isExpanded {
@@ -466,7 +386,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func updateSeparatorAppearance() {
-        guard let button = separatorItem.button else { return }
+        guard let button = separatorItem?.button else { return }
 
         if isExpanded && settings.showSeparatorLine {
             button.image = makeSeparatorImage()
@@ -492,11 +412,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func isSeparatorPositionedCorrectly() -> Bool {
         guard let toggleFrame = toggleItem.button?.window?.frame,
-              let separatorFrame = separatorItem.button?.window?.frame else {
+              let separatorFrame = separatorItem?.button?.window?.frame else {
             return true
         }
 
-        // Only enforce when both frames have valid non-zero origins on screen.
         if toggleFrame.width == 0 || separatorFrame.width == 0 {
             return true
         }
